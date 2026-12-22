@@ -8,7 +8,7 @@ metadata:
 spec:
   project: default
   source:
-    repoURL: https://github.com/REPLACE_ME/quicknotes.git
+    repoURL: https://github.com/praveenkumar9098/quicknotes.git
     targetRevision: main
     path: k8s/prod
   destination:
