@@ -1,0 +1,205 @@
+# QuickNotes pipeline: scan and test -> build, scan, push -> nonprod (auto) -> prod (approval)
+#
+# One-time setup in Azure DevOps (see the build guide, Stage 7):
+#   - Service connection "azure-connection" (Azure Resource Manager, workload identity federation)
+#   - Environments "quicknotes-nonprod" (no checks) and "quicknotes-prod" (with an approval)
+#   - Secret pipeline variable GITHUB_TOKEN (a GitHub token that may push to this repo)
+#   - Fill in the two REPLACE_ME values below
+
+trigger:
+  branches:
+    include:
+      - main
+
+pr: none
+
+variables:
+  azureServiceConnection: 'azure-connection'
+  tfstateStorageAccount: 'REPLACE_ME'               # printed by infra/scripts/bootstrap-state.sh
+  githubRepo: 'REPLACE_ME/quicknotes'               # your-github-username/quicknotes
+  imageTag: '$(Build.BuildId)'
+  gitleaksImage: 'zricethezav/gitleaks:v8.30.1'
+  checkovImage: 'bridgecrew/checkov:3.4.15'
+  trivyImage: 'aquasec/trivy:0.69.3'                # better: pin by digest (see the guide)
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+stages:
+  # ---------------- Stage 1: check everything before building ----------------
+  - stage: Validate
+    displayName: 'Scan and test'
+    jobs:
+      - job: scan
+        displayName: 'Gitleaks, Terraform, Checkov'
+        steps:
+          - checkout: self
+            fetchDepth: 0
+
+          - script: |
+              docker run --rm -v "$(Build.SourcesDirectory):/repo" \
+                $(gitleaksImage) detect --source=/repo --verbose
+            displayName: 'Gitleaks (secrets in git history)'
+
+          - script: |
+              set -e
+              terraform fmt -check -recursive infra/terraform
+              for env in shared nonprod prod; do
+                (cd infra/terraform/envs/$env && terraform init -backend=false -input=false && terraform validate)
+              done
+            displayName: 'Terraform fmt and validate'
+
+          - script: |
+              docker run --rm -v "$(Build.SourcesDirectory):/src" \
+                $(checkovImage) -d /src --framework terraform dockerfile --compact --quiet --soft-fail
+            displayName: 'Checkov (Terraform + Dockerfiles)'
+
+      - job: tests
+        displayName: 'Unit tests'
+        steps:
+          - task: NodeTool@0
+            inputs:
+              versionSpec: '24.x'
+          - script: |
+              cd api
+              npm ci
+              npm test
+            displayName: 'Node.js: npm test'
+
+  # ---------------- Stage 2: create ACR, build, scan, push ----------------
+  - stage: Build
+    displayName: 'Build, scan and push images'
+    dependsOn: Validate
+    jobs:
+      - job: images
+        displayName: 'ACR (Terraform), build 2 images, Trivy, push'
+        steps:
+          - task: AzureCLI@2
+            name: acr
+            displayName: 'Terraform apply shared (ACR)'
+            inputs:
+              azureSubscription: $(azureServiceConnection)
+              scriptType: bash
+              scriptLocation: inlineScript
+              addSpnToEnvironment: true
+              inlineScript: |
+                set -e
+                source infra/scripts/arm-env.sh
+                export TFSTATE_SA=$(tfstateStorageAccount)
+                ./infra/scripts/tf.sh shared apply -auto-approve -input=false
+                SERVER=$(./infra/scripts/tf.sh shared output -raw acr_login_server)
+                echo "##vso[task.setvariable variable=acrServer;isOutput=true]$SERVER"
+
+          - task: AzureCLI@2
+            displayName: 'Build, Trivy scan, push'
+            inputs:
+              azureSubscription: $(azureServiceConnection)
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -e
+                SERVER=$(acr.acrServer)
+                az acr login --name "${SERVER%%.*}"
+                for svc in api web; do
+                  IMAGE="$SERVER/quicknotes-$svc:$(imageTag)"
+                  docker build -t "$IMAGE" "$svc"
+                  docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+                    $(trivyImage) image --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed "$IMAGE"
+                  docker push "$IMAGE"
+                done
+
+  # ---------------- Stage 3: nonprod, automatic ----------------
+  - stage: DeployNonprod
+    displayName: 'Infrastructure: nonprod'
+    dependsOn: Build
+    variables:
+      acrServer: $[ stageDependencies.Build.images.outputs['acr.acrServer'] ]
+    jobs:
+      - deployment: nonprod
+        displayName: 'Terraform apply nonprod, update image tag'
+        environment: quicknotes-nonprod
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+                - task: AzureCLI@2
+                  displayName: 'Terraform apply nonprod + database secret'
+                  inputs:
+                    azureSubscription: $(azureServiceConnection)
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    addSpnToEnvironment: true
+                    inlineScript: |
+                      set -e
+                      source infra/scripts/arm-env.sh
+                      export TFSTATE_SA=$(tfstateStorageAccount)
+                      ./infra/scripts/tf.sh nonprod plan -out=tfplan -input=false
+                      ./infra/scripts/tf.sh nonprod apply -input=false tfplan
+                      ./infra/scripts/k8s-secret.sh nonprod
+                - script: |
+                    set -e
+                    REPO="https://x-access-token:${GITHUB_TOKEN}@github.com/$(githubRepo).git"
+                    git config user.email "pipeline@quicknotes.local"
+                    git config user.name "Azure Pipelines"
+                    git fetch "$REPO" main
+                    git checkout -B main FETCH_HEAD
+                    FILE=k8s/nonprod/kustomization.yaml
+                    sed -i "s|newName: .*/quicknotes-api|newName: $(acrServer)/quicknotes-api|" $FILE
+                    sed -i "s|newName: .*/quicknotes-web|newName: $(acrServer)/quicknotes-web|" $FILE
+                    sed -i "s|newTag: .*|newTag: \"$(imageTag)\"|" $FILE
+                    git add $FILE
+                    git commit -m "Deploy $(imageTag) to nonprod [skip ci]" || echo "Nothing to change"
+                    git push "$REPO" main
+                  displayName: 'Update nonprod image tag in Git (ArgoCD deploys it)'
+                  env:
+                    GITHUB_TOKEN: $(GITHUB_TOKEN)
+
+  # ---------------- Stage 4: prod, needs approval ----------------
+  - stage: DeployProd
+    displayName: 'Infrastructure: prod (approval)'
+    dependsOn:
+      - Build
+      - DeployNonprod
+    variables:
+      acrServer: $[ stageDependencies.Build.images.outputs['acr.acrServer'] ]
+    jobs:
+      - deployment: prod
+        displayName: 'Terraform apply prod, update image tag'
+        environment: quicknotes-prod          # the approval check lives on this environment
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+                - task: AzureCLI@2
+                  displayName: 'Terraform apply prod + database secret'
+                  inputs:
+                    azureSubscription: $(azureServiceConnection)
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    addSpnToEnvironment: true
+                    inlineScript: |
+                      set -e
+                      source infra/scripts/arm-env.sh
+                      export TFSTATE_SA=$(tfstateStorageAccount)
+                      ./infra/scripts/tf.sh prod plan -out=tfplan -input=false
+                      ./infra/scripts/tf.sh prod apply -input=false tfplan
+                      ./infra/scripts/k8s-secret.sh prod
+                - script: |
+                    set -e
+                    REPO="https://x-access-token:${GITHUB_TOKEN}@github.com/$(githubRepo).git"
+                    git config user.email "pipeline@quicknotes.local"
+                    git config user.name "Azure Pipelines"
+                    git fetch "$REPO" main
+                    git checkout -B main FETCH_HEAD
+                    FILE=k8s/prod/kustomization.yaml
+                    sed -i "s|newName: .*/quicknotes-api|newName: $(acrServer)/quicknotes-api|" $FILE
+                    sed -i "s|newName: .*/quicknotes-web|newName: $(acrServer)/quicknotes-web|" $FILE
+                    sed -i "s|newTag: .*|newTag: \"$(imageTag)\"|" $FILE
+                    git add $FILE
+                    git commit -m "Deploy $(imageTag) to prod [skip ci]" || echo "Nothing to change"
+                    git push "$REPO" main
+                  displayName: 'Update prod image tag in Git (ArgoCD deploys it)'
+                  env:
+                    GITHUB_TOKEN: $(GITHUB_TOKEN)

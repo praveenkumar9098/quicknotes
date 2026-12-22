@@ -1,0 +1,19 @@
+# Prod: the same base, but 2 copies of each pod.
+# The pipeline updates newName and newTag below only after approval.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: quicknotes
+resources:
+  - ../base
+replicas:
+  - name: api
+    count: 2
+  - name: web
+    count: 2
+images:
+  - name: quicknotes-api
+    newName: REPLACE_ME/quicknotes-api
+    newTag: "0"
+  - name: quicknotes-web
+    newName: REPLACE_ME/quicknotes-web
+    newTag: "0"

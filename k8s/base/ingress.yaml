@@ -1,0 +1,17 @@
+# The front door: sends web traffic from the public IP to the "web" Service.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: quicknotes
+spec:
+  ingressClassName: webapprouting.kubernetes.azure.com   # the AKS app routing add-on
+  rules:
+    - http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: web
+                port:
+                  number: 80

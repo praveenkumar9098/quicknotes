@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>QuickNotes</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 640px; margin: 40px auto; padding: 0 16px; color: #1f2937; }
+    h1 { margin-bottom: 4px; }
+    p.sub { color: #6b7280; margin-top: 0; }
+    form { display: flex; gap: 8px; margin: 24px 0; }
+    input { flex: 1; padding: 10px; border: 1px solid #d1d5db; border-radius: 8px; font-size: 16px; }
+    button { padding: 10px 18px; border: 0; border-radius: 8px; background: #2563eb; color: white; font-size: 16px; cursor: pointer; }
+    ul { list-style: none; padding: 0; }
+    li { padding: 12px; border: 1px solid #e5e7eb; border-radius: 8px; margin-bottom: 8px; }
+    small { color: #6b7280; display: block; margin-top: 4px; }
+    #error { color: #b91c1c; }
+  </style>
+</head>
+<body>
+  <h1>QuickNotes</h1>
+  <p class="sub">A tiny app for practising DevOps.</p>
+
+  <form id="note-form">
+    <input id="note-text" placeholder="Write a note..." maxlength="500" required>
+    <button type="submit">Add</button>
+  </form>
+  <p id="error"></p>
+  <ul id="notes"></ul>
+
+  <script>
+    // The page calls /api/... on the same address. nginx forwards it to the API.
+    const list = document.getElementById("notes");
+    const error = document.getElementById("error");
+
+    async function loadNotes() {
+      try {
+        const res = await fetch("/api/notes");
+        if (!res.ok) throw new Error("API returned " + res.status);
+        const notes = await res.json();
+        list.innerHTML = "";
+        for (const n of notes) {
+          const li = document.createElement("li");
+          li.textContent = n.text;
+          const when = document.createElement("small");
+          when.textContent = new Date(n.created_at).toLocaleString();
+          li.appendChild(when);
+          list.appendChild(li);
+        }
+        error.textContent = "";
+      } catch (e) {
+        error.textContent = "Could not load notes: " + e.message;
+      }
+    }
+
+    document.getElementById("note-form").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const input = document.getElementById("note-text");
+      const res = await fetch("/api/notes", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: input.value })
+      });
+      if (res.ok) { input.value = ""; loadNotes(); }
+      else { error.textContent = "Could not save the note."; }
+    });
+
+    loadNotes();
+  </script>
+</body>
+</html>

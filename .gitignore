@@ -1,0 +1,16 @@
+# Secrets and local settings
+.env
+
+# Node.js libraries (npm ci downloads them again)
+node_modules/
+
+# Terraform: plugins, state and saved plans
+.terraform/
+*.tfstate
+*.tfstate.*
+tfplan
+
+# Logs and OS files
+*.log
+.DS_Store
+Thumbs.db

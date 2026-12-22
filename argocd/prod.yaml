@@ -1,0 +1,22 @@
+# Install this in the PROD cluster: kubectl apply -f argocd/prod.yaml
+# ArgoCD then keeps the cluster matching the k8s/prod folder in Git.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: quicknotes
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/REPLACE_ME/quicknotes.git
+    targetRevision: main
+    path: k8s/prod
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: quicknotes
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
