@@ -16,7 +16,7 @@ pr: none
 variables:
   azureServiceConnection: 'azure-connection'
   tfstateStorageAccount: 'REPLACE_ME'               # printed by infra/scripts/bootstrap-state.sh
-  githubRepo: 'REPLACE_ME/quicknotes'               # your-github-username/quicknotes
+  githubRepo: 'praveenkumar9098/quicknotes/quicknotes'               # your-github-username/quicknotes
   imageTag: '$(Build.BuildId)'
   gitleaksImage: 'zricethezav/gitleaks:v8.30.1'
   checkovImage: 'bridgecrew/checkov:3.4.15'
